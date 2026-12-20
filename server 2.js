@@ -1,0 +1,453 @@
+// L3NNY AFK Backend v2: Mehrbenutzer, Tarife, Gratis-Codes, Ankündigungen, Mineflayer-Bots
+const express = require('express')
+const mineflayer = require('mineflayer')
+const fs = require('fs')
+const path = require('path')
+const crypto = require('crypto')
+const bedrock = require('bedrock-protocol')
+const { Authflow, Titles } = require('prismarine-auth')
+
+const PORT = process.env.PORT || 3000
+const PASSWORD = process.env.ADMIN_PASSWORD // Passwort des Benutzers "admin" (Pflicht)
+const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, 'data')
+const DB_FILE = path.join(DATA_DIR, 'db.json')
+if (!PASSWORD || PASSWORD.length < 10) {
+  console.error('Setze ADMIN_PASSWORD (mind. 10 Zeichen) als Umgebungsvariable.')
+  process.exit(1)
+}
+fs.mkdirSync(DATA_DIR, { recursive: true })
+
+// ---------- Speicher ----------
+let db = { servers: [], accounts: [], users: [], plans: [], codes: [], news: [] }
+const merge = o => { db = { servers: [], accounts: [], users: [], plans: [], codes: [], news: [], ...o } }
+try { merge(JSON.parse(fs.readFileSync(DB_FILE, 'utf8'))) } catch {}
+
+// Dauerhafter Speicher (Upstash Redis, kostenlos), alles AES-256-GCM-verschlüsselt
+const R_URL = process.env.UPSTASH_REDIS_REST_URL
+const R_TOKEN = process.env.UPSTASH_REDIS_REST_TOKEN
+const REMOTE = !!(R_URL && R_TOKEN)
+const KEY = crypto.createHash('sha256').update(process.env.ENCRYPTION_KEY || PASSWORD).digest()
+const enc = t => {
+  const iv = crypto.randomBytes(12), c = crypto.createCipheriv('aes-256-gcm', KEY, iv)
+  const d = Buffer.concat([c.update(t, 'utf8'), c.final()])
+  return Buffer.concat([iv, c.getAuthTag(), d]).toString('base64')
+}
+const dec = b => {
+  const x = Buffer.from(b, 'base64'), d = crypto.createDecipheriv('aes-256-gcm', KEY, x.subarray(0, 12))
+  d.setAuthTag(x.subarray(12, 28))
+  return Buffer.concat([d.update(x.subarray(28)), d.final()]).toString('utf8')
+}
+async function remoteCmd(cmd) {
+  const r = await fetch(R_URL, { method: 'POST', headers: { Authorization: 'Bearer ' + R_TOKEN }, body: JSON.stringify(cmd) })
+  const j = await r.json()
+  if (j.error) throw new Error(j.error)
+  return j.result
+}
+const remoteSet = (k, v) => remoteCmd(['SET', k, enc(v)])
+const remoteGet = async k => { const v = await remoteCmd(['GET', k]); return v ? dec(v) : null }
+const save = () => {
+  fs.writeFileSync(DB_FILE, JSON.stringify(db, null, 2))
+  if (REMOTE) remoteSet('afk:db', JSON.stringify(db)).catch(e => console.error('Speichern fehlgeschlagen:', e.message))
+}
+async function loadRemote() {
+  if (!REMOTE) return
+  try { const v = await remoteGet('afk:db'); if (v) merge(JSON.parse(v)) }
+  catch (e) { console.error('Laden fehlgeschlagen (falscher ENCRYPTION_KEY?):', e.message); process.exit(1) }
+}
+const authDir = id => path.join(DATA_DIR, 'auth', id)
+async function pushAuth(id) {
+  if (!REMOTE) return
+  try {
+    const dir = authDir(id), files = {}
+    for (const f of fs.readdirSync(dir)) if (fs.statSync(path.join(dir, f)).isFile()) files[f] = fs.readFileSync(path.join(dir, f), 'utf8')
+    await remoteSet('afk:auth:' + id, JSON.stringify(files))
+  } catch {}
+}
+async function pullAuth(id) {
+  if (!REMOTE) return
+  try {
+    const raw = await remoteGet('afk:auth:' + id)
+    if (!raw) return
+    const dir = authDir(id); fs.mkdirSync(dir, { recursive: true })
+    for (const [f, c] of Object.entries(JSON.parse(raw))) fs.writeFileSync(path.join(dir, path.basename(f)), c)
+  } catch {}
+}
+const ensureAuth = async id => { if (!fs.existsSync(authDir(id))) await pullAuth(id) }
+const id = () => crypto.randomBytes(6).toString('hex')
+
+// ---------- Benutzer, Tarife ----------
+const DAY = 86400e3
+const owner = x => x.ownerId || 'admin' // alte Einträge gehören dem Admin
+const hash = (pw, salt) => crypto.scryptSync(pw, salt, 32).toString('hex')
+const safeEq = (a, b) => { a = Buffer.from(String(a)); b = Buffer.from(String(b)); return a.length === b.length && crypto.timingSafeEqual(a, b) }
+const planOf = uid => {
+  if (uid === 'admin') return { name: 'Admin', maxAccounts: 99 }
+  const u = db.users.find(x => x.id === uid)
+  if (!u || !u.planId || !u.expiresAt || u.expiresAt < Date.now()) return null
+  return db.plans.find(p => p.id === u.planId) || null
+}
+const limitOf = uid => (planOf(uid) || {}).maxAccounts || 0
+const grant = (u, planId, days) => {
+  const base = u.planId === planId && u.expiresAt > Date.now() ? u.expiresAt : Date.now()
+  u.planId = planId; u.expiresAt = base + days * DAY
+}
+
+// ---------- Bots ----------
+const runtime = new Map()
+const rt = a => {
+  if (!runtime.has(a)) runtime.set(a, { bot: null, status: 'offline', since: 0, msa: null, timer: null, wanted: false, log: [], con: [], seq: 0 })
+  return runtime.get(a)
+}
+function con(r, type, text) { // Konsolen-Puffer: letzte 200 Zeilen pro Bot
+  r.con.push({ n: ++r.seq, t: Date.now(), type, text: String(text).slice(0, 300) })
+  if (r.con.length > 200) r.con.shift()
+}
+const note = (r, m) => { r.log.unshift(new Date().toISOString() + ' ' + m); r.log = r.log.slice(0, 20); con(r, 'sys', m) }
+function infoOf(r) { // Live-Infos (Position, Leben, Spieler), nur bei Java verfügbar
+  const b = r.bot
+  if (!b || r.status !== 'online') return null
+  if (b.entity && b.entity.position) {
+    const p = b.entity.position
+    return { pos: [Math.round(p.x), Math.round(p.y), Math.round(p.z)], health: b.health || 0, food: b.food || 0,
+      players: Object.keys(b.players || {}).filter(n => n !== b.username).slice(0, 30) }
+  }
+  return {}
+}
+function bedrockSend(client, text) { // Bedrock-Befehle sind experimentell
+  if (text.startsWith('/')) client.queue('command_request', { command: text, origin: { type: 'player', uuid: '', request_id: '', player_entity_id: '' }, internal: false, version: 52 })
+  else client.queue('text', { type: 'chat', needs_translation: false, source_name: client.username, xuid: '', platform_chat_id: '', filtered_message: '', message: text })
+}
+
+function startBot(acc) {
+  const r = rt(acc.id)
+  const srv = db.servers.find(s => s.id === acc.serverId)
+  if (!srv) return note(r, 'Server nicht gefunden')
+  if (r.bot) return
+  r.wanted = true; r.status = 'connecting'
+  const [host, port] = srv.host.split(':')
+  const onCode = d => { r.msa = { code: d.user_code, url: d.verification_uri }; r.status = 'login'; note(r, 'Microsoft-Login nötig') }
+  const up = bot => {
+    r.status = 'online'; r.since = Date.now(); r.msa = null; note(r, 'Verbunden')
+    pushAuth(acc.id); clearInterval(r.push); r.push = setInterval(() => pushAuth(acc.id), 10 * 60e3)
+    if (bot) { // Anti-AFK nur für Java: alle 30 s kurz umsehen und springen
+      r.afk = setInterval(() => {
+        try {
+          bot.look(Math.random() * Math.PI * 2, 0, true)
+          bot.setControlState('jump', true); setTimeout(() => bot.setControlState('jump', false), 300)
+        } catch {}
+      }, 30000)
+    }
+  }
+  const down = reason => {
+    clearInterval(r.afk); clearInterval(r.push); r.bot = null; r.since = 0
+    r.status = r.wanted ? 'reconnecting' : 'offline'
+    note(r, 'Getrennt: ' + (reason || 'unbekannt'))
+    if (r.wanted) { clearTimeout(r.timer); r.timer = setTimeout(() => startBot(acc), 30000) }
+  }
+  try {
+    if (srv.edition === 'bedrock') {
+      const opts = { host, port: port ? +port : 19132, username: acc.name, offline: false, profilesFolder: authDir(acc.id), onMsaCode: onCode }
+      if (srv.version && srv.version !== 'auto') opts.version = srv.version
+      const client = bedrock.createClient(opts)
+      r.bot = client
+      client.once('spawn', () => up(null))
+      client.on('close', () => down('Verbindung geschlossen'))
+      client.on('disconnect', p => note(r, 'Kick: ' + String((p && (p.message || p.reason)) || '').slice(0, 120)))
+      client.on('text', p => { if (p && p.message) con(r, 'chat', (p.source_name ? p.source_name + ': ' : '') + p.message) })
+      client.on('error', e => note(r, 'Fehler: ' + e.message))
+    } else {
+      const bot = mineflayer.createBot({
+        host, port: port ? +port : 25565,
+        username: acc.name, auth: 'microsoft', version: srv.version,
+        profilesFolder: authDir(acc.id), onMsaCode: onCode
+      })
+      r.bot = bot
+      bot.once('spawn', () => up(bot))
+      bot.on('messagestr', m => con(r, 'chat', m))
+      bot.on('end', down)
+      bot.on('kicked', e => note(r, 'Kick: ' + String(JSON.stringify(e)).slice(0, 120)))
+      bot.on('error', e => note(r, 'Fehler: ' + e.message))
+    }
+  } catch (e) { note(r, 'Fehler: ' + e.message); down(e.message) }
+}
+function stopBot(acc) {
+  const r = rt(acc.id)
+  r.wanted = false
+  clearTimeout(r.timer); clearInterval(r.afk); clearInterval(r.push)
+  if (r.bot) { try { (r.bot.quit || r.bot.close).call(r.bot) } catch {} r.bot = null }
+  r.status = 'offline'; r.since = 0; r.msa = null
+}
+const dropAccount = a => {
+  stopBot(a)
+  if (REMOTE) remoteCmd(['DEL', 'afk:auth:' + a.id]).catch(() => {})
+  db.accounts = db.accounts.filter(x => x.id !== a.id)
+}
+// Jede Minute: Accounts ohne gültigen Tarif stoppen
+setInterval(() => {
+  db.accounts.forEach(a => { if (rt(a.id).wanted && !limitOf(owner(a))) { a.autostart = false; stopBot(a); note(rt(a.id), 'Tarif abgelaufen'); save() } })
+}, 60e3)
+
+// ---------- API ----------
+const app = express()
+app.set('trust proxy', 1)
+app.use(express.json({ limit: '10kb' }))
+app.get('/health', (_, res) => res.send('ok'))
+
+const sessions = new Map() // token -> { uid, at }
+const tries = new Map()
+const limited = (ip, max, windowMs) => {
+  const t = tries.get(ip) || { n: 0, at: Date.now() }
+  if (Date.now() - t.at > windowMs) { t.n = 0; t.at = Date.now() }
+  tries.set(ip, t)
+  return t
+}
+// Anmeldung mit Microsoft-Account (Geräte-Code). Funktioniert für Java- und Bedrock-Accounts.
+const pending = new Map()
+setInterval(() => { for (const [k, p] of pending) if (Date.now() - p.created > 15 * 60e3) pending.delete(k) }, 60e3)
+async function gamertag(x) {
+  try {
+    const r = await fetch('https://profile.xboxlive.com/users/me/profile/settings?settings=Gamertag', {
+      headers: { Authorization: `XBL3.0 x=${x.userHash};${x.XSTSToken}`, 'x-xbl-contract-version': '2', Accept: 'application/json' }
+    })
+    const j = await r.json()
+    return j.profileUsers[0].settings.find(s => s.id === 'Gamertag').value
+  } catch { return null }
+}
+app.post('/api/ms/start', (req, res) => {
+  const t = limited('ms' + req.ip, 10, 3600e3)
+  if (t.n >= 10 || pending.size >= 30) return res.status(429).json({ error: 'Zu viele Anmeldungen, versuche es später.' })
+  t.n++
+  const role = req.body.role === 'host' ? 'host' : 'user'
+  const pid = crypto.randomBytes(16).toString('hex')
+  const p = { status: 'pending', code: null, url: null, created: Date.now() }
+  pending.set(pid, p)
+  const dir = path.join(DATA_DIR, 'panel-auth', pid)
+  const flow = new Authflow('panel', dir, { authTitle: Titles.MinecraftNintendoSwitch, deviceType: 'Nintendo', flow: 'live' },
+    d => { p.code = d.user_code; p.url = d.verification_uri })
+  flow.getXboxToken('http://xboxlive.com').then(async x => {
+    const xuid = String(x.userXUID || '')
+    if (!xuid) throw new Error('keine XUID erhalten')
+    const gt = ((await gamertag(x)) || 'Spieler-' + xuid.slice(-4)).slice(0, 40)
+    let u = db.users.find(v => v.xuid === xuid)
+    if (!u) { u = { id: id(), name: gt, xuid, role, approved: false, planId: null, expiresAt: 0, created: Date.now() }; db.users.push(u); save() }
+    else if ((u.role || 'user') !== role) { p.status = 'role'; p.role = u.role || 'user'; return }
+    else if (u.name !== gt) { u.name = gt; save() }
+    if (!u.approved) { p.status = 'approval'; return }
+    const token = crypto.randomBytes(24).toString('hex')
+    sessions.set(token, { uid: u.id, at: Date.now() })
+    p.status = 'done'; p.token = token
+  }).catch(e => { console.error('MS-Login fehlgeschlagen:', e.message); p.status = 'error' })
+    .finally(() => fs.rm(dir, { recursive: true, force: true }, () => {})) // Panel-Tokens werden nicht gespeichert
+  res.json({ pid })
+})
+app.get('/api/ms/poll/:pid', (req, res) => {
+  const p = pending.get(req.params.pid)
+  if (!p) return res.status(404).json({ status: 'error' })
+  const out = { status: p.status, code: p.code, url: p.url, token: p.token, role: p.role }
+  if (['done', 'approval', 'role', 'error'].includes(p.status)) pending.delete(req.params.pid)
+  res.json(out)
+})
+
+// Admin-Anmeldung per Passwort (ADMIN_PASSWORD)
+app.post('/api/login', (req, res) => {
+  const t = limited('log' + req.ip, 5, 15 * 60e3)
+  if (t.n >= 5) return res.status(429).json({ error: 'Zu viele Versuche, warte 15 Minuten.' })
+  if (!safeEq(String(req.body.password || ''), PASSWORD)) { t.n++; return res.status(401).json({ error: 'Passwort falsch.' }) }
+  const token = crypto.randomBytes(24).toString('hex')
+  sessions.set(token, { uid: 'admin', at: Date.now() })
+  res.json({ token })
+})
+
+const auth = (req, res, next) => {
+  const token = (req.headers.authorization || '').replace('Bearer ', ''), s = sessions.get(token)
+  if (!s || Date.now() - s.at > 12 * 3600e3) { sessions.delete(token); return res.status(401).json({ error: 'Nicht angemeldet' }) }
+  s.at = Date.now()
+  if (s.uid !== 'admin' && !db.users.find(u => u.id === s.uid && u.approved)) return res.status(401).json({ error: 'Nicht angemeldet' })
+  const u0 = db.users.find(u => u.id === s.uid)
+  req.user = { id: s.uid, admin: s.uid === 'admin', role: s.uid === 'admin' ? 'admin' : (u0.role || 'user') }
+  next()
+}
+const adminOnly = (req, res, next) => (req.user.admin ? next() : res.status(403).json({ error: 'Nur für Admins' }))
+app.use('/api', auth)
+
+const view = a => {
+  const r = rt(a.id)
+  return { id: a.id, name: a.name, serverId: a.serverId, status: r.status, uptimeMs: r.since ? Date.now() - r.since : 0, msa: r.msa, log: r.log.slice(0, 5) }
+}
+const mine = (list, x, req) => list.find(i => i.id === x && owner(i) === req.user.id)
+
+app.get('/api/me', (req, res) => {
+  const u = db.users.find(x => x.id === req.user.id), p = planOf(req.user.id)
+  res.json({ name: req.user.admin ? 'admin' : u.name, admin: req.user.admin, role: req.user.role, plan: p && { name: p.name, maxAccounts: p.maxAccounts }, expiresAt: req.user.admin ? 0 : u && u.expiresAt })
+})
+const hostView = s => {
+  const l = db.accounts.filter(a => a.serverId === s.id), h = db.users.find(u => u.id === owner(s))
+  return { id: s.id, name: s.name, host: s.host, edition: s.edition, version: s.version, open: s.open, maxBots: s.maxBots,
+    bots: l.length, online: l.filter(a => rt(a.id).status === 'online').length, hostName: h ? h.name : 'Admin' }
+}
+app.get('/api/state', (req, res) => res.json({
+  servers: db.servers.filter(s => owner(s) === req.user.id).map(s => (s.public ? hostView(s) : s)),
+  hosted: db.servers.filter(s => s.public).map(hostView),
+  accounts: db.accounts.filter(a => owner(a) === req.user.id).map(view)
+}))
+
+app.post('/api/servers', (req, res) => {
+  const { name, host, version } = req.body
+  if (!name || !host) return res.status(400).json({ error: 'Name und Adresse nötig' })
+  const cap = req.user.role === 'host' ? 3 : 5
+  if (!req.user.admin && db.servers.filter(s => owner(s) === req.user.id).length >= cap) return res.status(400).json({ error: 'Maximal ' + cap + ' Server.' })
+  if (!/^[A-Za-z0-9.\-:]{3,100}$/.test(String(host))) return res.status(400).json({ error: 'Ungültige Server-Adresse' })
+  const edition = req.body.edition === 'bedrock' ? 'bedrock' : 'java'
+  const s = { id: id(), ownerId: req.user.id, name: String(name).slice(0, 40), host: String(host), edition, version: edition === 'bedrock' ? 'auto' : String(version || '1.21.11').slice(0, 10), public: req.user.role === 'host', open: true, maxBots: Math.min(Math.max(+req.body.maxBots || 5, 1), 50) }
+  db.servers.push(s); save(); res.json(s)
+})
+app.delete('/api/servers/:id', (req, res) => {
+  const s = mine(db.servers, req.params.id, req)
+  if (!s) return res.status(404).json({ error: 'Nicht gefunden' })
+  db.accounts.filter(a => a.serverId === s.id).forEach(dropAccount)
+  db.servers = db.servers.filter(x => x.id !== s.id); save(); res.json({ ok: true })
+})
+app.post('/api/servers/:id/settings', (req, res) => {
+  const s = mine(db.servers, req.params.id, req)
+  if (!s || !s.public) return res.status(404).json({ error: 'Nicht gefunden' })
+  if (typeof req.body.open === 'boolean') s.open = req.body.open
+  if (req.body.maxBots) s.maxBots = Math.min(Math.max(+req.body.maxBots || 1, 1), 50)
+  if (!s.open) db.accounts.filter(a => a.serverId === s.id).forEach(a => { a.autostart = false; stopBot(a); note(rt(a.id), 'Host hat AFK pausiert') })
+  save(); res.json({ ok: true })
+})
+app.post('/api/accounts', (req, res) => {
+  const { name, serverId } = req.body
+  const srv = db.servers.find(s => s.id === serverId && (owner(s) === req.user.id || (s.public && s.open)))
+  if (!name || !srv) return res.status(400).json({ error: 'Name und gültiger Server nötig' })
+  if (srv.public && db.accounts.filter(a => a.serverId === srv.id).length >= srv.maxBots) return res.status(403).json({ error: 'Dieser Server hat sein Bot-Limit erreicht.' })
+  const count = db.accounts.filter(a => owner(a) === req.user.id).length
+  if (count >= limitOf(req.user.id)) return res.status(403).json({ error: 'Kein aktiver Tarif oder Account-Limit erreicht.' })
+  const a = { id: id(), ownerId: req.user.id, name: String(name).slice(0, 40), serverId }
+  db.accounts.push(a); save(); res.json(view(a))
+})
+app.post('/api/accounts/:id/start', async (req, res) => {
+  const a = mine(db.accounts, req.params.id, req)
+  if (!a) return res.status(404).json({ error: 'Account nicht gefunden' })
+  if (!limitOf(req.user.id)) return res.status(403).json({ error: 'Kein aktiver Tarif.' })
+  const sv = db.servers.find(x => x.id === a.serverId)
+  if (sv && sv.public && !sv.open) return res.status(403).json({ error: 'Der Host hat AFK auf diesem Server pausiert.' })
+  a.autostart = true; save(); await ensureAuth(a.id); startBot(a); res.json(view(a))
+})
+app.post('/api/accounts/:id/stop', (req, res) => {
+  const a = mine(db.accounts, req.params.id, req)
+  if (!a) return res.status(404).json({ error: 'Account nicht gefunden' })
+  a.autostart = false; save(); stopBot(a); res.json(view(a))
+})
+app.delete('/api/accounts/:id', (req, res) => {
+  const a = mine(db.accounts, req.params.id, req)
+  if (a) { dropAccount(a); save() }
+  res.json({ ok: true })
+})
+
+// Konsole: Live-Ansicht und Befehle
+app.get('/api/accounts/:id/console', (req, res) => {
+  const a = mine(db.accounts, req.params.id, req)
+  if (!a) return res.status(404).json({ error: 'Account nicht gefunden' })
+  const r = rt(a.id), since = +req.query.since || 0
+  res.json({ status: r.status, uptimeMs: r.since ? Date.now() - r.since : 0, info: infoOf(r), lines: r.con.filter(l => l.n > since) })
+})
+const lastCmd = new Map()
+app.post('/api/accounts/:id/command', (req, res) => {
+  const a = mine(db.accounts, req.params.id, req)
+  if (!a) return res.status(404).json({ error: 'Account nicht gefunden' })
+  const r = rt(a.id), text = String(req.body.text || '').trim()
+  if (!text || text.length > 200) return res.status(400).json({ error: 'Befehl leer oder zu lang (max. 200 Zeichen).' })
+  if (r.status !== 'online' || !r.bot) return res.status(409).json({ error: 'Der Bot ist nicht online.' })
+  if (Date.now() - (lastCmd.get(a.id) || 0) < 1500) return res.status(429).json({ error: 'Bitte langsamer: max. 1 Befehl alle 1,5 Sekunden.' })
+  lastCmd.set(a.id, Date.now())
+  try {
+    if (r.bot.entity) r.bot.chat(text); else bedrockSend(r.bot, text)
+    con(r, 'cmd', '> ' + text)
+    res.json({ ok: true })
+  } catch (e) { res.status(500).json({ error: 'Senden fehlgeschlagen: ' + e.message }) }
+})
+
+// Tarife, Codes, Ankündigungen (für alle lesbar)
+app.get('/api/plans', (req, res) => res.json(db.plans.filter(p => p.active || req.user.admin)))
+app.get('/api/news', (_, res) => res.json(db.news.slice().reverse().slice(0, 20)))
+app.post('/api/redeem', (req, res) => {
+  const c = db.codes.find(x => x.code === String(req.body.code || '').trim().toUpperCase())
+  const u = db.users.find(x => x.id === req.user.id)
+  if (!u) return res.status(400).json({ error: 'Der Admin braucht keinen Code.' })
+  if (!c) return res.status(404).json({ error: 'Code ungültig.' })
+  if (c.redeemedBy.includes(u.id)) return res.status(400).json({ error: 'Du hast diesen Code schon eingelöst.' })
+  if (!db.plans.find(p => p.id === c.planId)) return res.status(400).json({ error: 'Tarif existiert nicht mehr.' })
+  c.redeemedBy.push(u.id); grant(u, c.planId, c.days); save()
+  res.json({ ok: true })
+})
+
+// ---------- Admin ----------
+const admin = express.Router()
+admin.use(adminOnly)
+admin.post('/plans', (req, res) => {
+  const { name, price, maxAccounts } = req.body
+  if (!name || !(+maxAccounts > 0)) return res.status(400).json({ error: 'Name und Account-Anzahl nötig' })
+  const p = { id: id(), name: String(name).slice(0, 40), price: String(price || 'Kostenlos').slice(0, 30), maxAccounts: Math.min(+maxAccounts, 50), active: true }
+  db.plans.push(p); save(); res.json(p)
+})
+admin.post('/plans/:id/toggle', (req, res) => {
+  const p = db.plans.find(x => x.id === req.params.id)
+  if (!p) return res.status(404).json({ error: 'Nicht gefunden' })
+  p.active = !p.active; save(); res.json(p)
+})
+admin.delete('/plans/:id', (req, res) => {
+  db.plans = db.plans.filter(p => p.id !== req.params.id)
+  db.codes = db.codes.filter(c => c.planId !== req.params.id); save(); res.json({ ok: true })
+})
+admin.get('/codes', (_, res) => res.json(db.codes))
+admin.post('/codes', (req, res) => {
+  const { planId, days } = req.body
+  if (!db.plans.find(p => p.id === planId) || !(+days > 0)) return res.status(400).json({ error: 'Tarif und Tage nötig' })
+  const c = { code: crypto.randomBytes(5).toString('hex').toUpperCase(), planId, days: Math.min(+days, 365), redeemedBy: [] }
+  db.codes.push(c); save(); res.json(c)
+})
+admin.delete('/codes/:code', (req, res) => { db.codes = db.codes.filter(c => c.code !== req.params.code); save(); res.json({ ok: true }) })
+admin.post('/news', (req, res) => {
+  const { title, text } = req.body
+  if (!title) return res.status(400).json({ error: 'Titel nötig' })
+  const n = { id: id(), title: String(title).slice(0, 80), text: String(text || '').slice(0, 1000), at: Date.now() }
+  db.news.push(n); save(); res.json(n)
+})
+admin.delete('/news/:id', (req, res) => { db.news = db.news.filter(n => n.id !== req.params.id); save(); res.json({ ok: true }) })
+admin.get('/users', (_, res) => res.json(db.users.map(u => ({
+  id: u.id, name: u.name, role: u.role || 'user', approved: u.approved, planId: u.planId, expiresAt: u.expiresAt,
+  accounts: db.accounts.filter(a => owner(a) === u.id).length
+}))))
+admin.post('/users/:id/approve', (req, res) => {
+  const u = db.users.find(x => x.id === req.params.id)
+  if (!u) return res.status(404).json({ error: 'Nicht gefunden' })
+  u.approved = true; save(); res.json({ ok: true })
+})
+admin.post('/users/:id/plan', (req, res) => {
+  const u = db.users.find(x => x.id === req.params.id), { planId, days } = req.body
+  if (!u || !db.plans.find(p => p.id === planId) || !(+days > 0)) return res.status(400).json({ error: 'Benutzer, Tarif und Tage nötig' })
+  grant(u, planId, Math.min(+days, 365)); save(); res.json({ ok: true })
+})
+admin.delete('/users/:id', (req, res) => {
+  db.accounts.filter(a => owner(a) === req.params.id).forEach(dropAccount)
+  const gone = db.servers.filter(s => owner(s) === req.params.id).map(s => s.id)
+  db.accounts.filter(a => gone.includes(a.serverId)).forEach(dropAccount)
+  db.servers = db.servers.filter(s => owner(s) !== req.params.id)
+  db.users = db.users.filter(u => u.id !== req.params.id)
+  for (const [t, s] of sessions) if (s.uid === req.params.id) sessions.delete(t)
+  save(); res.json({ ok: true })
+})
+app.use('/api/admin', admin)
+
+// Die Seite liegt entweder in public/index.html oder direkt neben server.js (index.html)
+const pageFile = ['public/index.html', 'index.html'].map(f => path.join(__dirname, f)).find(f => fs.existsSync(f))
+app.get('/', (_, res) => (pageFile ? res.sendFile(pageFile) : res.status(404).send('index.html fehlt')))
+
+;(async () => {
+  await loadRemote() // erst laden, dann Port öffnen, damit nichts überschrieben wird
+  app.listen(PORT, async () => {
+    console.log('AFK-Backend läuft auf Port ' + PORT + (REMOTE ? ' (dauerhafter Speicher aktiv)' : ' (nur lokaler Speicher)'))
+    for (const a of db.accounts.filter(a => a.autostart && limitOf(owner(a)))) { await ensureAuth(a.id); startBot(a) }
+  })
+})()
+process.on('uncaughtException', e => console.error('Fehler:', e.message))
