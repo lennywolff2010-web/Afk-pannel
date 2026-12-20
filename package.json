@@ -17,5 +17,8 @@
   "optionalDependencies": {
     "prismarine-viewer": "^1.32.0",
     "http-proxy": "^1.18.1"
+  },
+  "overrides": {
+    "canvas": "npm:@napi-rs/canvas@^0.1.0"
   }
 }
