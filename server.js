@@ -214,10 +214,16 @@ function startBot(acc) {
     }
   }
   const down = reason => {
+    if (r.since && Date.now() - r.since > 120e3) r.fails = 0 // lief länger als 2 Min.: Zähler zurücksetzen
     stopViewer(r); clearInterval(r.afk); clearInterval(r.push); r.bot = null; r.since = 0
     r.status = r.wanted ? 'reconnecting' : 'offline'
     note(r, 'Getrennt: ' + (reason || 'unbekannt'))
-    if (r.wanted) { clearTimeout(r.timer); r.timer = setTimeout(() => startBot(acc), 30000) }
+    if (r.wanted) {
+      clearTimeout(r.timer)
+      const wait = Math.min(30e3 * 2 ** (r.fails || 0), 300e3); r.fails = (r.fails || 0) + 1
+      note(r, 'Neuer Versuch in ' + Math.round(wait / 1000) + ' s')
+      r.timer = setTimeout(() => startBot(acc), wait)
+    }
   }
   try {
     if (srv.edition === 'bedrock') {
@@ -565,6 +571,8 @@ app.get('/', (_, res) => (pageFile ? res.sendFile(pageFile) : res.status(404).se
   await loadRemote() // erst laden, dann Port öffnen, damit nichts überschrieben wird
   for (const x of db.sessions || []) sessions.set(x.h, { uid: x.uid, at: x.at }) // gespeicherte Anmeldungen wiederherstellen
   const server = app.listen(PORT, async () => {
+    const SELF = process.env.RENDER_EXTERNAL_URL // Render setzt die öffentliche Adresse automatisch
+    if (SELF) setInterval(() => fetch(SELF + '/health').catch(() => {}), 10 * 60e3) // alle 10 Min. (Einschlafen erst nach 15 Min.)
     console.log('AFK-Backend läuft auf Port ' + PORT + (REMOTE ? ' (dauerhafter Speicher aktiv)' : ' (nur lokaler Speicher)'))
     for (const a of db.accounts.filter(a => a.autostart && limitOf(owner(a)))) { await ensureAuth(a.id); startBot(a) }
   })
