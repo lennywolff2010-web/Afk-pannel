@@ -1,0 +1,675 @@
+// L3NNY AFK Backend v2: Mehrbenutzer, Tarife, Gratis-Codes, Ankündigungen, Mineflayer-Bots
+const express = require('express')
+const mineflayer = require('mineflayer')
+const fs = require('fs')
+const path = require('path')
+const crypto = require('crypto')
+const bedrock = require('bedrock-protocol')
+const { Authflow, Titles } = require('prismarine-auth')
+// Optional: 3D-Ansicht (prismarine-viewer) und Proxy. Fehlen sie, läuft das Panel trotzdem.
+let PV = null, HP = null
+try { PV = require('prismarine-viewer').mineflayer } catch (e) { console.warn('3D-Ansicht nicht verfügbar:', e.message) }
+try { HP = require('http-proxy') } catch (e) { console.warn('http-proxy fehlt:', e.message) }
+const MAX_VIEWERS = +process.env.MAX_VIEWERS || 1
+const VIEWER_VERSIONS = ['1.8.8', '1.9.4', '1.10.2', '1.11.2', '1.12.2', '1.13.2', '1.14.4', '1.15.2', '1.16.1', '1.16.4', '1.17.1', '1.18.1', '1.19', '1.20.1', '1.21.1', '1.21.4'] // von prismarine-viewer unterstützt
+const viewers = new Map() // geheimer Schlüssel -> { port, mode, timer }
+let nextPort = 3100
+
+const PORT = process.env.PORT || 3000
+const PASSWORD = process.env.ADMIN_PASSWORD // Passwort des Benutzers "admin" (Pflicht)
+const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, 'data')
+const DB_FILE = path.join(DATA_DIR, 'db.json')
+if (!PASSWORD || PASSWORD.length < 10) {
+  console.error('Setze ADMIN_PASSWORD (mind. 10 Zeichen) als Umgebungsvariable.')
+  process.exit(1)
+}
+fs.mkdirSync(DATA_DIR, { recursive: true })
+
+// ---------- Speicher ----------
+let db = { servers: [], accounts: [], users: [], plans: [], codes: [], news: [], sessions: [] }
+const merge = o => { db = { servers: [], accounts: [], users: [], plans: [], codes: [], news: [], sessions: [], ...o } }
+try { merge(JSON.parse(fs.readFileSync(DB_FILE, 'utf8'))) } catch {}
+
+// Dauerhafter Speicher (Upstash Redis, kostenlos), alles AES-256-GCM-verschlüsselt
+const R_URL = process.env.UPSTASH_REDIS_REST_URL
+const R_TOKEN = process.env.UPSTASH_REDIS_REST_TOKEN
+const REMOTE = !!(R_URL && R_TOKEN)
+const KEY = crypto.createHash('sha256').update(process.env.ENCRYPTION_KEY || PASSWORD).digest()
+const enc = t => {
+  const iv = crypto.randomBytes(12), c = crypto.createCipheriv('aes-256-gcm', KEY, iv)
+  const d = Buffer.concat([c.update(t, 'utf8'), c.final()])
+  return Buffer.concat([iv, c.getAuthTag(), d]).toString('base64')
+}
+const dec = b => {
+  const x = Buffer.from(b, 'base64'), d = crypto.createDecipheriv('aes-256-gcm', KEY, x.subarray(0, 12))
+  d.setAuthTag(x.subarray(12, 28))
+  return Buffer.concat([d.update(x.subarray(28)), d.final()]).toString('utf8')
+}
+async function remoteCmd(cmd) {
+  const r = await fetch(R_URL, { method: 'POST', headers: { Authorization: 'Bearer ' + R_TOKEN }, body: JSON.stringify(cmd) })
+  const j = await r.json()
+  if (j.error) throw new Error(j.error)
+  return j.result
+}
+const remoteSet = (k, v) => remoteCmd(['SET', k, enc(v)])
+const remoteGet = async k => { const v = await remoteCmd(['GET', k]); return v ? dec(v) : null }
+const save = () => {
+  db.sessions = [...sessions].map(([h, s]) => ({ h, uid: s.uid, at: s.at })) // Anmeldungen mitspeichern
+  fs.writeFileSync(DB_FILE, JSON.stringify(db, null, 2))
+  if (REMOTE) remoteSet('afk:db', JSON.stringify(db)).catch(e => console.error('Speichern fehlgeschlagen:', e.message))
+}
+async function loadRemote() {
+  if (!REMOTE) return
+  try { const v = await remoteGet('afk:db'); if (v) merge(JSON.parse(v)) }
+  catch (e) { console.error('Laden fehlgeschlagen (falscher ENCRYPTION_KEY?):', e.message); process.exit(1) }
+}
+const authDir = id => path.join(DATA_DIR, 'auth', id)
+async function pushAuth(id) {
+  if (!REMOTE) return
+  try {
+    const dir = authDir(id), files = {}
+    for (const f of fs.readdirSync(dir)) if (fs.statSync(path.join(dir, f)).isFile()) files[f] = fs.readFileSync(path.join(dir, f), 'utf8')
+    await remoteSet('afk:auth:' + id, JSON.stringify(files))
+  } catch {}
+}
+async function pullAuth(id) {
+  if (!REMOTE) return
+  try {
+    const raw = await remoteGet('afk:auth:' + id)
+    if (!raw) return
+    const dir = authDir(id); fs.mkdirSync(dir, { recursive: true })
+    for (const [f, c] of Object.entries(JSON.parse(raw))) fs.writeFileSync(path.join(dir, path.basename(f)), c)
+  } catch {}
+}
+const ensureAuth = async id => { if (!fs.existsSync(authDir(id))) await pullAuth(id) }
+const id = () => crypto.randomBytes(6).toString('hex')
+
+// ---------- Benutzer, Tarife ----------
+const DAY = 86400e3
+const owner = x => x.ownerId || 'admin' // alte Einträge gehören dem Admin
+const hash = (pw, salt) => crypto.scryptSync(pw, salt, 32).toString('hex')
+const safeEq = (a, b) => { a = Buffer.from(String(a)); b = Buffer.from(String(b)); return a.length === b.length && crypto.timingSafeEqual(a, b) }
+const planOf = uid => {
+  if (uid === 'admin') return { name: 'Admin', maxAccounts: 99 }
+  const u = db.users.find(x => x.id === uid)
+  if (!u || !u.planId || !u.expiresAt || u.expiresAt < Date.now()) return null
+  return db.plans.find(p => p.id === u.planId) || null
+}
+const limitOf = uid => (planOf(uid) || {}).maxAccounts || 0
+const grant = (u, planId, days) => {
+  const base = u.planId === planId && u.expiresAt > Date.now() ? u.expiresAt : Date.now()
+  u.planId = planId; u.expiresAt = base + days * DAY
+}
+
+// ---------- Bots ----------
+const runtime = new Map()
+const rt = a => {
+  if (!runtime.has(a)) runtime.set(a, { bot: null, status: 'offline', since: 0, msa: null, timer: null, wanted: false, log: [], con: [], seq: 0 })
+  return runtime.get(a)
+}
+function con(r, type, text) { // Konsolen-Puffer: letzte 200 Zeilen pro Bot
+  r.con.push({ n: ++r.seq, t: Date.now(), type, text: String(text).replace(/§./g, '').slice(0, 300) })
+  if (r.con.length > 200) r.con.shift()
+}
+const note = (r, m) => { r.log.unshift(new Date().toISOString() + ' ' + m); r.log = r.log.slice(0, 20); con(r, 'sys', m) }
+function infoOf(r) { // Live-Infos (Position, Leben, Spieler), nur bei Java verfügbar
+  const b = r.bot
+  if (!b || r.status !== 'online') return null
+  if (b.entity && b.entity.position) {
+    const p = b.entity.position
+    return { pos: [Math.round(p.x), Math.round(p.y), Math.round(p.z)], health: b.health || 0, food: b.food || 0,
+      players: Object.keys(b.players || {}).filter(n => n !== b.username).slice(0, 30) }
+  }
+  return {}
+}
+const BLOCK_COLORS = [[/water/, '#3b82f6'], [/lava/, '#f97316'], [/grass_block/, '#4ade80'], [/leaves/, '#166534'],
+  [/log|wood|stem/, '#854d0e'], [/planks/, '#d97706'], [/sand/, '#fde68a'], [/snow/, '#f8fafc'], [/ice/, '#bae6fd'],
+  [/dirt|mud|podzol|farmland|path/, '#92400e'], [/stone|deepslate|cobble|andesite|diorite|granite|tuff|basalt|bedrock/, '#9ca3af'],
+  [/gravel/, '#6b7280'], [/netherrack/, '#7f1d1d'], [/obsidian/, '#1e1b4b'], [/cactus/, '#15803d'], [/glass/, '#bfdbfe']]
+function blockColor(name) {
+  for (const [re, c] of BLOCK_COLORS) if (re.test(name)) return c
+  let h = 0
+  for (const ch of name) h = (h * 31 + ch.charCodeAt(0)) % 360
+  return `hsl(${h},35%,45%)`
+}
+function cmdsFrom(p) { // Befehle, die der Server dem Spieler schickt (declare_commands)
+  const root = p.nodes[p.rootIndex || 0]
+  const names = root.children.map(i => p.nodes[i]).filter(n => n && n.extraNodeData && n.extraNodeData.name).map(n => '/' + n.extraNodeData.name)
+  return [...new Set(names)].sort().slice(0, 500)
+}
+// Live-Ansicht (nur Java): Karte von oben, Entities in der Nähe, Inventar, aktuelle Tätigkeit
+function viewOf(r) {
+  const b = r.bot
+  if (!b || r.status !== 'online' || !b.entity || !b.entity.position) return { available: false }
+  if (r.viewCache && Date.now() - r.viewCache.t < 2000) return r.viewCache.data
+  try {
+    const me = b.entity.position, R = 12, palette = ['#0b0b0d'], idx = new Map([['air', 0]]), grid = []
+    for (let dz = -R; dz <= R; dz++) {
+      const row = []
+      for (let dx = -R; dx <= R; dx++) {
+        let name = 'air'
+        for (let dy = 8; dy >= -24; dy--) {
+          const blk = b.blockAt(me.offset(dx, dy, dz))
+          if (blk && blk.name !== 'air' && blk.name !== 'cave_air' && blk.name !== 'void_air') { name = blk.name; break }
+        }
+        if (!idx.has(name)) { idx.set(name, palette.length); palette.push(blockColor(name)) }
+        row.push(idx.get(name))
+      }
+      grid.push(row)
+    }
+    const entities = Object.values(b.entities || {}).filter(e => e !== b.entity && e.position && !['object', 'orb', 'global'].includes(e.type)).map(e => {
+      const dx = e.position.x - me.x, dy = e.position.y - me.y, dz = e.position.z - me.z
+      return { kind: e.type || 'other', name: (String(e.username || e.displayName || e.name || e.type).replace(/§./g, '').trim() || String(e.type)).slice(0, 24), dx: +dx.toFixed(1), dz: +dz.toFixed(1), dist: +Math.hypot(dx, dy, dz).toFixed(1) }
+    }).filter(e => e.dist <= 40).sort((x, y) => x.dist - y.dist).slice(0, 40)
+    const v = b.entity.velocity
+    let action = 'steht still'
+    if (b.isSleeping) action = 'schläft'
+    else if (b.controlState && b.controlState.jump) action = 'springt'
+    else if (v && Math.hypot(v.x, v.z) > 0.05) action = 'bewegt sich'
+    else if (b.entity.onGround === false) action = 'ist in der Luft'
+    const under = b.blockAt(me.offset(0, -1, 0))
+    const item = i => ({ name: i.displayName || i.name, count: i.count })
+    const data = {
+      available: true, r: R, grid, palette, yaw: b.entity.yaw || 0, entities, action,
+      pos: [Math.floor(me.x), Math.floor(me.y), Math.floor(me.z)], health: b.health || 0, food: b.food || 0,
+      level: b.experience ? b.experience.level : 0, isDay: b.time ? !!b.time.isDay : null, raining: !!b.isRaining,
+      standingOn: under ? under.name : null, held: b.heldItem ? item(b.heldItem) : null,
+      inv: (b.inventory ? b.inventory.items() : []).slice(0, 40).map(item)
+    }
+    r.viewCache = { t: Date.now(), data }
+    return data
+  } catch (e) { return { available: false, error: e.message } }
+}
+function stopViewer(r) {
+  if (!r.viewer) return
+  clearTimeout(r.viewer.timer); viewers.delete(r.viewer.key)
+  try { if (r.bot && r.bot.viewer && r.bot.viewer.close) r.bot.viewer.close() } catch {}
+  r.viewer = null
+}
+function startViewer(r, mode, accId) {
+  const key = crypto.createHmac('sha256', KEY).update('viewer:' + accId).digest('hex').slice(0, 32), port = nextPort++ // stabiler, geheimer Link
+  if (nextPort > 3400) nextPort = 3100
+  PV(r.bot, { port, prefix: '/v/' + key, firstPerson: mode === 'first', viewDistance: mode === 'first' ? 2 : 3 }) // kleine Sichtweite spart Rechenleistung
+  const v = { key, port, mode, timer: setTimeout(() => stopViewer(r), 30 * 60e3) } // nach 30 Min. automatisch beenden
+  viewers.set(key, v); r.viewer = v
+  return v
+}
+function bedrockSend(client, text) { // Bedrock-Befehle sind experimentell
+  if (text.startsWith('/')) client.queue('command_request', { command: text, origin: { type: 'player', uuid: '', request_id: '', player_entity_id: '' }, internal: false, version: 52 })
+  else client.queue('text', { type: 'chat', needs_translation: false, source_name: client.username, xuid: '', platform_chat_id: '', filtered_message: '', message: text })
+}
+
+function startBot(acc) {
+  const r = rt(acc.id)
+  const srv = db.servers.find(s => s.id === acc.serverId)
+  if (!srv) return note(r, 'Server nicht gefunden')
+  if (r.bot) return
+  r.wanted = true; r.status = 'connecting'
+  const [host, port] = srv.host.split(':')
+  const onCode = d => { r.msa = { code: d.user_code, url: d.verification_uri }; r.status = 'login'; note(r, 'Microsoft-Login nötig') }
+  const up = bot => {
+    r.status = 'online'; r.since = Date.now(); r.msa = null; note(r, 'Verbunden')
+    pushAuth(acc.id); clearInterval(r.push); r.push = setInterval(() => pushAuth(acc.id), 10 * 60e3)
+    if (bot) { // Anti-AFK nur für Java: alle 30 s kurz umsehen und springen
+      r.afk = setInterval(() => {
+        try {
+          bot.look(Math.random() * Math.PI * 2, 0, true)
+          bot.setControlState('jump', true); setTimeout(() => bot.setControlState('jump', false), 300)
+        } catch {}
+      }, 30000)
+    }
+  }
+  const down = reason => {
+    if (r.since && Date.now() - r.since > 120e3) r.fails = 0 // lief länger als 2 Min.: Zähler zurücksetzen
+    stopViewer(r); clearInterval(r.afk); clearInterval(r.push); r.bot = null; r.since = 0
+    r.status = r.wanted ? 'reconnecting' : 'offline'
+    note(r, 'Getrennt: ' + (reason || 'unbekannt'))
+    if (r.wanted) {
+      clearTimeout(r.timer)
+      const wait = Math.min(30e3 * 2 ** (r.fails || 0), 300e3); r.fails = (r.fails || 0) + 1
+      note(r, 'Neuer Versuch in ' + Math.round(wait / 1000) + ' s')
+      r.timer = setTimeout(() => startBot(acc), wait)
+    }
+  }
+  try {
+    if (srv.edition === 'bedrock') {
+      const opts = { host, port: port ? +port : 19132, username: acc.name, offline: false, profilesFolder: authDir(acc.id), onMsaCode: onCode }
+      if (srv.version && srv.version !== 'auto') opts.version = srv.version
+      const client = bedrock.createClient(opts)
+      r.bot = client
+      client.once('spawn', () => up(null))
+      client.on('close', () => down('Verbindung geschlossen'))
+      client.on('disconnect', p => note(r, 'Kick: ' + String((p && (p.message || p.reason)) || '').slice(0, 120)))
+      client.on('text', p => { if (p && p.message) con(r, 'chat', (p.source_name ? p.source_name + ': ' : '') + p.message) })
+      client.on('error', e => note(r, 'Fehler: ' + e.message))
+    } else {
+      const bot = mineflayer.createBot({
+        host, port: port ? +port : 25565,
+        username: acc.name, auth: 'microsoft', version: srv.version,
+        profilesFolder: authDir(acc.id), onMsaCode: onCode, hideErrors: true
+      })
+      r.bot = bot
+      bot.once('spawn', () => up(bot))
+      bot.on('messagestr', m => con(r, 'chat', m))
+      bot._client.on('declare_commands', p => { try { r.cmds = cmdsFrom(p) } catch {} })
+      bot.on('end', down)
+      bot.on('kicked', e => note(r, 'Kick: ' + String(JSON.stringify(e)).slice(0, 120)))
+      bot.on('error', e => note(r, 'Fehler: ' + e.message))
+    }
+  } catch (e) { note(r, 'Fehler: ' + e.message); down(e.message) }
+}
+function stopBot(acc) {
+  const r = rt(acc.id)
+  r.wanted = false
+  stopViewer(r); clearTimeout(r.timer); clearInterval(r.afk); clearInterval(r.push)
+  if (r.bot) { try { (r.bot.quit || r.bot.close).call(r.bot) } catch {} r.bot = null }
+  r.status = 'offline'; r.since = 0; r.msa = null
+}
+const dropAccount = a => {
+  stopBot(a)
+  if (REMOTE) remoteCmd(['DEL', 'afk:auth:' + a.id]).catch(() => {})
+  db.accounts = db.accounts.filter(x => x.id !== a.id)
+}
+// Jede Minute: Accounts ohne gültigen Tarif stoppen
+setInterval(() => {
+  db.accounts.forEach(a => { if (rt(a.id).wanted && !limitOf(owner(a))) { a.autostart = false; stopBot(a); note(rt(a.id), 'Tarif abgelaufen'); save() } })
+}, 60e3)
+
+// ---------- API ----------
+const app = express()
+app.set('trust proxy', 1)
+app.use(express.json({ limit: '10kb' }))
+app.get('/health', (_, res) => res.send('ok'))
+
+// Angemeldet bleiben: Sitzungen werden (als Hash) mit der Datenbank gespeichert und gelten 30 Tage nach der letzten Nutzung
+const sessions = new Map() // Hash des Tokens -> { uid, at }
+const SESSION_MS = 30 * 24 * 3600e3
+const sha = t => crypto.createHash('sha256').update(String(t)).digest('hex')
+let sessionsDirty = false
+function newSession(uid) {
+  const token = crypto.randomBytes(24).toString('hex')
+  sessions.set(sha(token), { uid, at: Date.now() }); save()
+  return token
+}
+setInterval(() => {
+  const now = Date.now()
+  for (const [h, x] of sessions) if (now - x.at > SESSION_MS) { sessions.delete(h); sessionsDirty = true }
+  if (sessionsDirty) { sessionsDirty = false; save() }
+}, 10 * 60e3)
+const tries = new Map()
+const limited = (ip, max, windowMs) => {
+  const t = tries.get(ip) || { n: 0, at: Date.now() }
+  if (Date.now() - t.at > windowMs) { t.n = 0; t.at = Date.now() }
+  tries.set(ip, t)
+  return t
+}
+// Anmeldung mit Microsoft-Account (Geräte-Code). Funktioniert für Java- und Bedrock-Accounts.
+const pending = new Map()
+setInterval(() => { for (const [k, p] of pending) if (Date.now() - p.created > 15 * 60e3) pending.delete(k) }, 60e3)
+async function gamertag(x) {
+  try {
+    const r = await fetch('https://profile.xboxlive.com/users/me/profile/settings?settings=Gamertag', {
+      headers: { Authorization: `XBL3.0 x=${x.userHash};${x.XSTSToken}`, 'x-xbl-contract-version': '2', Accept: 'application/json' }
+    })
+    const j = await r.json()
+    return j.profileUsers[0].settings.find(s => s.id === 'Gamertag').value
+  } catch { return null }
+}
+app.post('/api/ms/start', (req, res) => {
+  const t = limited('ms' + req.ip, 10, 3600e3)
+  if (t.n >= 10 || pending.size >= 30) return res.status(429).json({ error: 'Zu viele Anmeldungen, versuche es später.' })
+  t.n++
+  const role = req.body.role === 'host' ? 'host' : 'user'
+  const pid = crypto.randomBytes(16).toString('hex')
+  const p = { status: 'pending', code: null, url: null, created: Date.now() }
+  pending.set(pid, p)
+  const dir = path.join(DATA_DIR, 'panel-auth', pid)
+  const flow = new Authflow('panel', dir, { authTitle: Titles.MinecraftNintendoSwitch, deviceType: 'Nintendo', flow: 'live' },
+    d => { p.code = d.user_code; p.url = d.verification_uri })
+  flow.getXboxToken('http://xboxlive.com').then(async x => {
+    const xuid = String(x.userXUID || '')
+    if (!xuid) throw new Error('keine XUID erhalten')
+    const gt = ((await gamertag(x)) || 'Spieler-' + xuid.slice(-4)).slice(0, 40)
+    let u = db.users.find(v => v.xuid === xuid)
+    if (!u) { u = { id: id(), name: gt, xuid, role, approved: false, planId: null, expiresAt: 0, created: Date.now() }; db.users.push(u); save() }
+    else if ((u.role || 'user') !== role) { p.status = 'role'; p.role = u.role || 'user'; return }
+    else if (u.name !== gt) { u.name = gt; save() }
+    if (!u.approved) { p.status = 'approval'; return }
+    p.token = newSession(u.id); p.status = 'done'
+  }).catch(e => { console.error('MS-Login fehlgeschlagen:', e.message); p.status = 'error' })
+    .finally(() => fs.rm(dir, { recursive: true, force: true }, () => {})) // Panel-Tokens werden nicht gespeichert
+  res.json({ pid })
+})
+app.get('/api/ms/poll/:pid', (req, res) => {
+  const p = pending.get(req.params.pid)
+  if (!p) return res.status(404).json({ status: 'error' })
+  const out = { status: p.status, code: p.code, url: p.url, token: p.token, role: p.role }
+  if (['done', 'approval', 'role', 'error'].includes(p.status)) pending.delete(req.params.pid)
+  res.json(out)
+})
+
+// Admin-Anmeldung per Passwort (ADMIN_PASSWORD)
+app.post('/api/login', (req, res) => {
+  const t = limited('log' + req.ip, 5, 15 * 60e3)
+  if (t.n >= 5) return res.status(429).json({ error: 'Zu viele Versuche, warte 15 Minuten.' })
+  if (!safeEq(String(req.body.password || ''), PASSWORD)) { t.n++; return res.status(401).json({ error: 'Passwort falsch.' }) }
+  res.json({ token: newSession('admin') })
+})
+
+const auth = (req, res, next) => {
+  const h = sha((req.headers.authorization || '').replace('Bearer ', '')), s = sessions.get(h)
+  if (!s || Date.now() - s.at > SESSION_MS) { sessions.delete(h); return res.status(401).json({ error: 'Nicht angemeldet' }) }
+  if (Date.now() - s.at > 3600e3) sessionsDirty = true
+  s.at = Date.now()
+  if (s.uid !== 'admin' && !db.users.find(u => u.id === s.uid && u.approved)) return res.status(401).json({ error: 'Nicht angemeldet' })
+  const u0 = db.users.find(u => u.id === s.uid)
+  req.user = { id: s.uid, admin: s.uid === 'admin', role: s.uid === 'admin' ? 'admin' : (u0.role || 'user') }
+  next()
+}
+const adminOnly = (req, res, next) => (req.user.admin ? next() : res.status(403).json({ error: 'Nur für Admins' }))
+app.use('/api', auth)
+
+const view = a => {
+  const r = rt(a.id)
+  return { id: a.id, name: a.name, serverId: a.serverId, status: r.status, uptimeMs: r.since ? Date.now() - r.since : 0, msa: r.msa, log: r.log.slice(0, 5) }
+}
+const mine = (list, x, req) => list.find(i => i.id === x && owner(i) === req.user.id)
+
+app.get('/api/me', (req, res) => {
+  const u = db.users.find(x => x.id === req.user.id), p = planOf(req.user.id)
+  res.json({ name: req.user.admin ? 'admin' : u.name, admin: req.user.admin, role: req.user.role, plan: p && { name: p.name, maxAccounts: p.maxAccounts }, expiresAt: req.user.admin ? 0 : u && u.expiresAt })
+})
+const hostView = s => {
+  const l = db.accounts.filter(a => a.serverId === s.id), h = db.users.find(u => u.id === owner(s))
+  return { id: s.id, name: s.name, host: s.host, edition: s.edition, version: s.version, open: s.open, maxBots: s.maxBots,
+    bots: l.length, online: l.filter(a => rt(a.id).status === 'online').length, hostName: h ? h.name : 'Admin' }
+}
+app.get('/api/state', (req, res) => res.json({
+  servers: db.servers.filter(s => owner(s) === req.user.id).map(s => (s.public ? hostView(s) : s)),
+  hosted: db.servers.filter(s => s.public).map(hostView),
+  accounts: db.accounts.filter(a => owner(a) === req.user.id).map(view)
+}))
+
+app.post('/api/servers', (req, res) => {
+  const { name, host, version } = req.body
+  if (!name || !host) return res.status(400).json({ error: 'Name und Adresse nötig' })
+  const cap = req.user.role === 'host' ? 3 : 5
+  if (!req.user.admin && db.servers.filter(s => owner(s) === req.user.id).length >= cap) return res.status(400).json({ error: 'Maximal ' + cap + ' Server.' })
+  if (!/^[A-Za-z0-9.\-:]{3,100}$/.test(String(host))) return res.status(400).json({ error: 'Ungültige Server-Adresse' })
+  const edition = req.body.edition === 'bedrock' ? 'bedrock' : 'java'
+  const s = { id: id(), ownerId: req.user.id, name: String(name).slice(0, 40), host: String(host), edition, version: edition === 'bedrock' ? 'auto' : String(version || '1.21.11').slice(0, 10), public: req.user.role === 'host', open: true, maxBots: Math.min(Math.max(+req.body.maxBots || 5, 1), 50) }
+  db.servers.push(s); save(); res.json(s)
+})
+app.delete('/api/servers/:id', (req, res) => {
+  const s = mine(db.servers, req.params.id, req)
+  if (!s) return res.status(404).json({ error: 'Nicht gefunden' })
+  db.accounts.filter(a => a.serverId === s.id).forEach(dropAccount)
+  db.servers = db.servers.filter(x => x.id !== s.id); save(); res.json({ ok: true })
+})
+app.post('/api/servers/:id/settings', (req, res) => {
+  const s = mine(db.servers, req.params.id, req)
+  if (!s || !s.public) return res.status(404).json({ error: 'Nicht gefunden' })
+  if (typeof req.body.open === 'boolean') s.open = req.body.open
+  if (req.body.maxBots) s.maxBots = Math.min(Math.max(+req.body.maxBots || 1, 1), 50)
+  if (!s.open) db.accounts.filter(a => a.serverId === s.id).forEach(a => { a.autostart = false; stopBot(a); note(rt(a.id), 'Host hat AFK pausiert') })
+  save(); res.json({ ok: true })
+})
+app.post('/api/accounts', (req, res) => {
+  const { name, serverId } = req.body
+  const srv = db.servers.find(s => s.id === serverId && (owner(s) === req.user.id || (s.public && s.open)))
+  if (!name || !srv) return res.status(400).json({ error: 'Name und gültiger Server nötig' })
+  if (srv.public && db.accounts.filter(a => a.serverId === srv.id).length >= srv.maxBots) return res.status(403).json({ error: 'Dieser Server hat sein Bot-Limit erreicht.' })
+  const count = db.accounts.filter(a => owner(a) === req.user.id).length
+  if (count >= limitOf(req.user.id)) return res.status(403).json({ error: 'Kein aktiver Tarif oder Account-Limit erreicht.' })
+  const a = { id: id(), ownerId: req.user.id, name: String(name).slice(0, 40), serverId }
+  db.accounts.push(a); save(); res.json(view(a))
+})
+app.post('/api/accounts/:id/start', async (req, res) => {
+  const a = mine(db.accounts, req.params.id, req)
+  if (!a) return res.status(404).json({ error: 'Account nicht gefunden' })
+  if (!limitOf(req.user.id)) return res.status(403).json({ error: 'Kein aktiver Tarif.' })
+  const sv = db.servers.find(x => x.id === a.serverId)
+  if (sv && sv.public && !sv.open) return res.status(403).json({ error: 'Der Host hat AFK auf diesem Server pausiert.' })
+  a.autostart = true; save(); await ensureAuth(a.id); startBot(a); res.json(view(a))
+})
+app.post('/api/accounts/:id/stop', (req, res) => {
+  const a = mine(db.accounts, req.params.id, req)
+  if (!a) return res.status(404).json({ error: 'Account nicht gefunden' })
+  a.autostart = false; save(); stopBot(a); res.json(view(a))
+})
+app.delete('/api/accounts/:id', (req, res) => {
+  const a = mine(db.accounts, req.params.id, req)
+  if (a) { dropAccount(a); save() }
+  res.json({ ok: true })
+})
+
+// Konsole: Live-Ansicht und Befehle
+app.get('/api/accounts/:id/console', (req, res) => {
+  const a = mine(db.accounts, req.params.id, req)
+  if (!a) return res.status(404).json({ error: 'Account nicht gefunden' })
+  const r = rt(a.id), since = +req.query.since || 0
+  res.json({ status: r.status, uptimeMs: r.since ? Date.now() - r.since : 0, info: infoOf(r), lines: r.con.filter(l => l.n > since), commands: req.query.cmds ? (r.cmds || []) : undefined })
+})
+app.get('/api/accounts/:id/view', (req, res) => {
+  const a = mine(db.accounts, req.params.id, req)
+  if (!a) return res.status(404).json({ error: 'Account nicht gefunden' })
+  res.json(viewOf(rt(a.id)))
+})
+app.post('/api/accounts/:id/view3d', (req, res) => {
+  const a = mine(db.accounts, req.params.id, req)
+  if (!a) return res.status(404).json({ error: 'Account nicht gefunden' })
+  const r = rt(a.id)
+  if (!PV || !HP) return res.status(501).json({ error: '3D-Ansicht ist auf dem Server nicht installiert.' })
+  if (r.status !== 'online' || !r.bot || !r.bot.entity) return res.status(409).json({ error: 'Der Java-Bot muss online sein.' })
+  if (!VIEWER_VERSIONS.includes(r.bot.version)) {
+    const srv = db.servers.find(x => x.id === a.serverId)
+    if (req.body.auto && srv && srv.edition !== 'bedrock' && owner(srv) === req.user.id) { // automatisch auf eine unterstützte Version wechseln
+      srv.version = '1.21.4'; save(); stopBot(a); setTimeout(() => startBot(a), 2000)
+      return res.json({ retry: true })
+    }
+    return res.status(400).json({ error: 'Die 3D-Ansicht unterstützt nur diese Versionen: ' + VIEWER_VERSIONS.slice(-5).join(', ') + ' (und ältere). Dein Bot nutzt ' + r.bot.version + '. Ändere die Version beim Server auf 1.21.4.' })
+  }
+  stopViewer(r)
+  if (viewers.size >= MAX_VIEWERS) return res.status(429).json({ error: 'Es läuft schon eine 3D-Ansicht. Beende sie zuerst (Speicher ist begrenzt).' })
+  try {
+    const v = startViewer(r, req.body.mode === 'first' ? 'first' : 'third', a.id)
+    note(r, '3D-Ansicht gestartet')
+    res.json({ url: '/v/' + v.key + '/' })
+  } catch (e) { stopViewer(r); res.status(500).json({ error: '3D-Ansicht fehlgeschlagen: ' + e.message }) }
+})
+app.delete('/api/accounts/:id/view3d', (req, res) => {
+  const a = mine(db.accounts, req.params.id, req)
+  if (a) stopViewer(rt(a.id))
+  res.json({ ok: true })
+})
+const ctlAt = new Map()
+app.post('/api/accounts/:id/control', (req, res) => {
+  const a = mine(db.accounts, req.params.id, req)
+  if (!a) return res.status(404).json({ error: 'Account nicht gefunden' })
+  const r = rt(a.id), b = r.bot
+  if (!b || r.status !== 'online' || !b.entity) return res.status(409).json({ error: 'Der Java-Bot muss online sein.' })
+  if (Date.now() - (ctlAt.get(a.id) || 0) < 40) return res.status(429).json({ error: 'zu schnell' })
+  ctlAt.set(a.id, Date.now())
+  const act = String(req.body.action || '')
+  try {
+    if (['forward', 'back', 'left', 'right', 'jump', 'sneak', 'sprint'].includes(act)) {
+      const on = !!req.body.on
+      r.ctl = r.ctl || {}
+      clearTimeout(r.ctl[act])
+      b.setControlState(act, on)
+      if (on) r.ctl[act] = setTimeout(() => { try { b.setControlState(act, false) } catch {} }, 2000) // stoppt von selbst, falls die Verbindung abreißt
+      return res.json({ ok: true })
+    }
+    if (act === 'look') {
+      const dy = Math.max(-1, Math.min(1, +req.body.dyaw || 0)), dp = Math.max(-1, Math.min(1, +req.body.dpitch || 0))
+      b.look(b.entity.yaw + dy, Math.max(-1.5, Math.min(1.5, b.entity.pitch + dp)), true)
+      return res.json({ ok: true })
+    }
+    res.status(400).json({ error: 'Unbekannte Aktion' })
+  } catch (e) { res.status(500).json({ error: e.message }) }
+})
+app.post('/api/servers/:id/version', (req, res) => {
+  const s = mine(db.servers, req.params.id, req), v = String(req.body.version || '').trim()
+  if (!s || s.edition === 'bedrock') return res.status(404).json({ error: 'Nicht gefunden' })
+  if (!/^1\.\d{1,2}(\.\d{1,2})?$/.test(v)) return res.status(400).json({ error: 'Ungültige Version, Beispiel: 1.21.4' })
+  s.version = v; save()
+  db.accounts.filter(a => a.serverId === s.id && rt(a.id).wanted).forEach(a => { stopBot(a); setTimeout(() => startBot(a), 2000) }) // mit neuer Version neu verbinden
+  res.json({ ok: true })
+})
+const lastCmd = new Map()
+app.post('/api/accounts/:id/command', (req, res) => {
+  const a = mine(db.accounts, req.params.id, req)
+  if (!a) return res.status(404).json({ error: 'Account nicht gefunden' })
+  const r = rt(a.id), text = String(req.body.text || '').trim()
+  if (!text || text.length > 200) return res.status(400).json({ error: 'Befehl leer oder zu lang (max. 200 Zeichen).' })
+  if (r.status !== 'online' || !r.bot) return res.status(409).json({ error: 'Der Bot ist nicht online.' })
+  if (Date.now() - (lastCmd.get(a.id) || 0) < 1500) return res.status(429).json({ error: 'Bitte langsamer: max. 1 Befehl alle 1,5 Sekunden.' })
+  lastCmd.set(a.id, Date.now())
+  try {
+    if (r.bot.entity) r.bot.chat(text); else bedrockSend(r.bot, text)
+    con(r, 'cmd', '> ' + text)
+    res.json({ ok: true })
+  } catch (e) { res.status(500).json({ error: 'Senden fehlgeschlagen: ' + e.message }) }
+})
+
+// Tarife, Codes, Ankündigungen (für alle lesbar)
+app.get('/api/plans', (req, res) => res.json(db.plans.filter(p => p.active || req.user.admin)))
+app.get('/api/news', (_, res) => res.json(db.news.slice().reverse().slice(0, 20)))
+app.post('/api/redeem', (req, res) => {
+  const c = db.codes.find(x => x.code === String(req.body.code || '').trim().toUpperCase())
+  const u = db.users.find(x => x.id === req.user.id)
+  if (!u) return res.status(400).json({ error: 'Der Admin braucht keinen Code.' })
+  if (!c) return res.status(404).json({ error: 'Code ungültig.' })
+  if (c.redeemedBy.includes(u.id)) return res.status(400).json({ error: 'Du hast diesen Code schon eingelöst.' })
+  if (!db.plans.find(p => p.id === c.planId)) return res.status(400).json({ error: 'Tarif existiert nicht mehr.' })
+  c.redeemedBy.push(u.id); grant(u, c.planId, c.days); save()
+  res.json({ ok: true })
+})
+
+// ---------- Admin ----------
+const admin = express.Router()
+admin.use(adminOnly)
+admin.post('/plans', (req, res) => {
+  const { name, price, maxAccounts } = req.body
+  if (!name || !(+maxAccounts > 0)) return res.status(400).json({ error: 'Name und Account-Anzahl nötig' })
+  const p = { id: id(), name: String(name).slice(0, 40), price: String(price || 'Kostenlos').slice(0, 30), maxAccounts: Math.min(+maxAccounts, 50), active: true }
+  db.plans.push(p); save(); res.json(p)
+})
+admin.post('/plans/:id/toggle', (req, res) => {
+  const p = db.plans.find(x => x.id === req.params.id)
+  if (!p) return res.status(404).json({ error: 'Nicht gefunden' })
+  p.active = !p.active; save(); res.json(p)
+})
+admin.delete('/plans/:id', (req, res) => {
+  db.plans = db.plans.filter(p => p.id !== req.params.id)
+  db.codes = db.codes.filter(c => c.planId !== req.params.id); save(); res.json({ ok: true })
+})
+admin.get('/codes', (_, res) => res.json(db.codes))
+admin.post('/codes', (req, res) => {
+  const { planId, days } = req.body
+  if (!db.plans.find(p => p.id === planId) || !(+days > 0)) return res.status(400).json({ error: 'Tarif und Tage nötig' })
+  const c = { code: crypto.randomBytes(5).toString('hex').toUpperCase(), planId, days: Math.min(+days, 365), redeemedBy: [] }
+  db.codes.push(c); save(); res.json(c)
+})
+admin.delete('/codes/:code', (req, res) => { db.codes = db.codes.filter(c => c.code !== req.params.code); save(); res.json({ ok: true }) })
+admin.post('/news', (req, res) => {
+  const { title, text } = req.body
+  if (!title) return res.status(400).json({ error: 'Titel nötig' })
+  const n = { id: id(), title: String(title).slice(0, 80), text: String(text || '').slice(0, 1000), at: Date.now() }
+  db.news.push(n); save(); res.json(n)
+})
+admin.delete('/news/:id', (req, res) => { db.news = db.news.filter(n => n.id !== req.params.id); save(); res.json({ ok: true }) })
+admin.get('/users', (_, res) => res.json(db.users.map(u => ({
+  id: u.id, name: u.name, role: u.role || 'user', approved: u.approved, planId: u.planId, expiresAt: u.expiresAt,
+  accounts: db.accounts.filter(a => owner(a) === u.id).length
+}))))
+admin.post('/users/:id/approve', (req, res) => {
+  const u = db.users.find(x => x.id === req.params.id)
+  if (!u) return res.status(404).json({ error: 'Nicht gefunden' })
+  u.approved = true; save(); res.json({ ok: true })
+})
+admin.post('/users/:id/plan', (req, res) => {
+  const u = db.users.find(x => x.id === req.params.id), { planId, days } = req.body
+  if (!u || !db.plans.find(p => p.id === planId) || !(+days > 0)) return res.status(400).json({ error: 'Benutzer, Tarif und Tage nötig' })
+  grant(u, planId, Math.min(+days, 365)); save(); res.json({ ok: true })
+})
+admin.delete('/users/:id', (req, res) => {
+  db.accounts.filter(a => owner(a) === req.params.id).forEach(dropAccount)
+  const gone = db.servers.filter(s => owner(s) === req.params.id).map(s => s.id)
+  db.accounts.filter(a => gone.includes(a.serverId)).forEach(dropAccount)
+  db.servers = db.servers.filter(s => owner(s) !== req.params.id)
+  db.users = db.users.filter(u => u.id !== req.params.id)
+  for (const [t, s] of sessions) if (s.uid === req.params.id) sessions.delete(t)
+  save(); res.json({ ok: true })
+})
+app.use('/api/admin', admin)
+
+// Eigene Kamera-Seite: läuft in einem eigenen Tab, damit das Panel bei einem Absturz erhalten bleibt
+const CAM_HTML = `<!DOCTYPE html><html lang="de"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><title>Kamera</title>
+<style>
+html,body{margin:0;height:100%;background:#000;overflow:hidden;font-family:system-ui,sans-serif;color:#fff}
+#w{position:fixed;inset:0;overflow:hidden}
+#f{border:0;transform-origin:0 0;position:absolute;left:0;top:0;background:#000}
+.pad{position:absolute;display:grid;grid-template-columns:repeat(3,64px);gap:6px;bottom:calc(env(safe-area-inset-bottom,0px) + 14px);z-index:3}
+.pad button,#top button,#top select{height:52px;font-size:22px;background:rgba(0,0,0,.55);color:#fff;border:1px solid rgba(255,255,255,.35);border-radius:12px;padding:0;touch-action:none;user-select:none;-webkit-user-select:none;-webkit-touch-callout:none}
+.pad button.on{background:#16a34a}
+#top{position:absolute;top:calc(env(safe-area-inset-top,0px) + 8px);left:8px;right:8px;display:flex;gap:8px;z-index:3;justify-content:space-between}
+#top button,#top select{height:40px;font-size:14px;padding:0 12px}
+#msg{position:absolute;top:58px;left:8px;right:8px;z-index:3;font-size:13px;text-align:center;color:#fca5a5}
+</style></head><body>
+<div id="w"><iframe id="f" allow="fullscreen"></iframe></div>
+<div id="top"><button id="end">Beenden</button><select id="q"><option value="1">Qualität: scharf</option><option value="1.5">Qualität: normal</option><option value="2">Qualität: leicht</option></select></div>
+<div id="msg"></div>
+<div class="pad" style="left:10px"><span></span><button data-hold="forward">▲</button><span></span><button data-hold="left">◀</button><button data-hold="back">▼</button><button data-hold="right">▶</button></div>
+<div class="pad" style="right:10px"><button data-look data-dy="0.4" data-dp="0">↺</button><button data-hold="jump">⤒</button><button data-look data-dy="-0.4" data-dp="0">↻</button><button data-look data-dy="0" data-dp="0.3">⬆</button><button data-hold="sprint">»</button><button data-look data-dy="0" data-dp="-0.3">⬇</button></div>
+<script>
+(function(){
+var P=new URLSearchParams(location.search),a=P.get('a')||'',k=P.get('k')||'',tok='';
+try{tok=localStorage.getItem('t')||''}catch(e){}
+var msg=document.getElementById('msg'),f=document.getElementById('f'),q=document.getElementById('q');
+if(!/^[0-9a-f]{12}$/.test(a)||!/^[0-9a-f]{32}$/.test(k)||!tok){msg.textContent='Ungültiger Link oder nicht angemeldet. Starte die Ansicht im Panel.';return}
+var sv='2';try{sv=localStorage.getItem('q')||'2'}catch(e){}
+q.value=sv;
+function size(){var s=parseFloat(q.value)||2;f.style.width=Math.round(innerWidth/s)+'px';f.style.height=Math.round(innerHeight/s)+'px';f.style.transform='scale('+s+')'}
+q.onchange=function(){try{localStorage.setItem('q',q.value)}catch(e){}size()};
+addEventListener('resize',size);size();f.src='/v/'+k+'/';
+function api(action,body){body.action=action;return fetch('/api/accounts/'+a+'/control',{method:'POST',headers:{'Content-Type':'application/json',Authorization:'Bearer '+tok},body:JSON.stringify(body)}).catch(function(){})}
+var held={};
+document.querySelectorAll('[data-hold]').forEach(function(b){var act=b.dataset.hold;
+function start(e){e.preventDefault();if(held[act])return;api(act,{on:true});held[act]=setInterval(function(){api(act,{on:true})},800);b.classList.add('on')}
+function stop(){if(!held[act])return;clearInterval(held[act]);delete held[act];api(act,{on:false});b.classList.remove('on')}
+b.addEventListener('pointerdown',start);['pointerup','pointercancel','pointerleave'].forEach(function(ev){b.addEventListener(ev,stop)});
+b.addEventListener('contextmenu',function(e){e.preventDefault()})});
+document.querySelectorAll('[data-look]').forEach(function(b){b.addEventListener('click',function(){api('look',{dyaw:+b.dataset.dy,dpitch:+b.dataset.dp})})});
+document.getElementById('end').onclick=function(){fetch('/api/accounts/'+a+'/view3d',{method:'DELETE',headers:{Authorization:'Bearer '+tok}}).then(function(){location.href='/'}).catch(function(){location.href='/'})};
+})();
+</script></body></html>`
+app.get('/cam', (_, res) => res.set('Cache-Control', 'no-store').type('html').send(CAM_HTML))
+const proxy = HP ? HP.createProxyServer({ ws: true }) : null
+if (proxy) proxy.on('error', () => {})
+app.use('/v/:key', (req, res) => {
+  const v = viewers.get(req.params.key)
+  if (!v || !proxy) return res.status(404).send('Ansicht beendet')
+  req.url = req.originalUrl
+  proxy.web(req, res, { target: 'http://127.0.0.1:' + v.port })
+})
+// Die Seite liegt entweder in public/index.html oder direkt neben server.js (index.html)
+const pageFile = ['public/index.html', 'index.html'].map(f => path.join(__dirname, f)).find(f => fs.existsSync(f))
+app.get('/', (_, res) => (pageFile ? res.sendFile(pageFile) : res.status(404).send('index.html fehlt')))
+
+;(async () => {
+  await loadRemote() // erst laden, dann Port öffnen, damit nichts überschrieben wird
+  for (const x of db.sessions || []) sessions.set(x.h, { uid: x.uid, at: x.at }) // gespeicherte Anmeldungen wiederherstellen
+  const server = app.listen(PORT, async () => {
+    const SELF = process.env.RENDER_EXTERNAL_URL // Render setzt die öffentliche Adresse automatisch
+    if (SELF) setInterval(() => fetch(SELF + '/health').catch(() => {}), 10 * 60e3) // alle 10 Min. (Einschlafen erst nach 15 Min.)
+    console.log('AFK-Backend läuft auf Port ' + PORT + (REMOTE ? ' (dauerhafter Speicher aktiv)' : ' (nur lokaler Speicher)'))
+    for (const a of db.accounts.filter(a => a.autostart && limitOf(owner(a)))) { await ensureAuth(a.id); startBot(a) }
+  })
+  server.on('upgrade', (req, socket, head) => { // WebSocket der 3D-Ansicht
+    const m = req.url.match(/^\/v\/([0-9a-f]{32})\//), v = m && viewers.get(m[1])
+    if (!v || !proxy) return socket.destroy()
+    proxy.ws(req, socket, head, { target: 'ws://127.0.0.1:' + v.port })
+  })
+})()
+process.on('uncaughtException', e => console.error('Fehler:', e.message))
