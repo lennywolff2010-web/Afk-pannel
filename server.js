@@ -123,6 +123,8 @@ function infoOf(r) { // Live-Infos (Position, Leben, Spieler), nur bei Java verf
     return { pos: [Math.round(p.x), Math.round(p.y), Math.round(p.z)], health: b.health || 0, food: b.food || 0,
       players: Object.keys(b.players || {}).filter(n => n !== b.username).slice(0, 30) }
   }
+  const d = r.bd
+  if (d && d.pos) return { pos: [Math.floor(d.pos.x), Math.floor(d.pos.y), Math.floor(d.pos.z)], health: d.health || 0, food: d.food || 0, players: [...d.players.values()].map(x => x.name).filter(Boolean).slice(0, 30) }
   return {}
 }
 const BLOCK_COLORS = [[/water/, '#3b82f6'], [/lava/, '#f97316'], [/grass_block/, '#4ade80'], [/leaves/, '#166534'],
@@ -326,9 +328,20 @@ setInterval(() => { // alle 15 Sekunden: Stars-Abfrage, Sell-Makro, Auszahlung
     } catch (e) { note(r, 'Makro-Fehler: ' + e.message) }
   }
 }, 15e3)
-function bedrockSend(client, text) { // Bedrock-Befehle sind experimentell
-  if (text.startsWith('/')) client.queue('command_request', { command: text, origin: { type: 'player', uuid: '', request_id: '', player_entity_id: '' }, internal: false, version: 52 })
-  else client.queue('text', { type: 'chat', needs_translation: false, source_name: client.username, xuid: '', platform_chat_id: '', filtered_message: '', message: text })
+function bedrockSend(client, text) { // Chat und Befehle für Bedrock; probiert mehrere Paketformate, falls eines abgelehnt wird
+  const name = (client.profile && client.profile.name) || client.username || ''
+  const xuid = (client.profile && client.profile.xuid) || ''
+  const tries = []
+  if (text.startsWith('/')) {
+    const origin = { type: 'player', uuid: '00000000-0000-0000-0000-000000000000', request_id: '', player_entity_id: '' }
+    for (const version of ['52', 52, 'latest']) tries.push(() => client.queue('command_request', { command: text, origin, internal: false, version }))
+  } else {
+    tries.push(() => client.queue('text', { type: 'chat', needs_translation: false, source_name: name, xuid, platform_chat_id: '', filtered_message: '', message: text }))
+    tries.push(() => client.queue('text', { type: 'chat', needs_translation: false, source_name: name, xuid: '', platform_chat_id: '', message: text }))
+  }
+  let last
+  for (const t of tries) { try { t(); return } catch (e) { last = e } }
+  throw last
 }
 
 function startBot(acc) {
@@ -369,7 +382,10 @@ function startBot(acc) {
       if (srv.version && srv.version !== 'auto') opts.version = srv.version
       const client = bedrock.createClient(opts)
       r.bot = client
-      client.once('spawn', () => up(null))
+      client.once('spawn', () => {
+        up(null)
+        r.afk = setInterval(() => { try { client.queue('animate', { action_id: 'swing_arm', runtime_entity_id: r.bd.rid }) } catch {} }, 45000) // einfache Aktivität gegen AFK-Kicks
+      })
       client.on('close', () => down('Verbindung geschlossen'))
       client.on('disconnect', p => note(r, 'Kick: ' + String((p && (p.message || p.reason)) || '').slice(0, 120)))
       client.on('text', p => {
@@ -381,6 +397,13 @@ function startBot(acc) {
         if (line) con(r, 'chat', line)
       })
       client.on('error', e => note(r, 'Fehler: ' + e.message))
+      r.bd = { rid: null, pos: null, health: null, food: null, players: new Map() } // Live-Daten aus den Bedrock-Paketen
+      client.on('start_game', p => { try { r.bd.rid = p.runtime_entity_id; r.bd.pos = p.player_position } catch {} })
+      client.on('move_player', p => { try { if (String(p.runtime_id) === String(r.bd.rid)) r.bd.pos = p.position; else { const q = r.bd.players.get(String(p.runtime_id)); if (q) q.pos = p.position } } catch {} })
+      client.on('add_player', p => { try { r.bd.players.set(String(p.runtime_id), { name: p.username, pos: p.position }) } catch {} })
+      client.on('remove_entity', p => { try { r.bd.players.delete(String(p.entity_id_self)) } catch {} })
+      client.on('update_attributes', p => { try { if (String(p.runtime_entity_id) !== String(r.bd.rid)) return; for (const at of p.attributes) { if (at.name === 'minecraft:health') r.bd.health = at.current; if (at.name === 'minecraft:player.hunger') r.bd.food = at.current } } catch {} })
+      client.on('available_commands', p => { try { r.cmds = [...new Set((p.command_data || []).map(c => '/' + c.name))].sort().slice(0, 500) } catch {} })
     } else {
       const bot = mineflayer.createBot({
         host, port: port ? +port : 25565,
