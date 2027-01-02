@@ -130,7 +130,7 @@ label.f{display:block;font-weight:500;margin:16px 0 6px}
 
 <section id="plans" class="hide"><h1>Tarife</h1><p class="s" id="myplan"></p>
 <div id="pl"></div>
-<div class="card"><b>Gratis-Code einlösen</b><div class="row" style="margin-top:8px"><input id="rc" placeholder="Code"><button class="btn" id="rb">Einlösen</button></div><div class="msg" id="rm"></div></div></section>
+<div class="card"><b>Gratis-Code einlösen</b><div class="row" style="margin-top:8px"><input id="rc" placeholder="Code"><button class="btn" id="rdb">Einlösen</button></div><div class="msg" id="rm"></div></div></section>
 
 <section id="news" class="hide"><h1>Ankündigungen</h1><p class="s">Neuigkeiten vom Admin.</p><div id="nl"></div></section>
 
@@ -333,7 +333,7 @@ $('al').onclick=e=>{const d=e.target.dataset;
   if(d.tg)act(()=>api('/accounts/'+d.tg+(d.on==='true'?'/stop':'/start'),'POST'));
   else if(d.co)openCon(d.co);
   else if(d.da&&confirm('Account entfernen?'))act(()=>api('/accounts/'+d.da,'DELETE'))};
-$('rb').onclick=async()=>{try{await api('/redeem','POST',{code:$('rc').value});msg('rm','Code eingelöst!',true);$('rc').value='';load()}catch(e){msg('rm',e.message,false)}};
+$('rdb').onclick=async()=>{try{await api('/redeem','POST',{code:$('rc').value});msg('rm','Code eingelöst!',true);$('rc').value='';load()}catch(e){msg('rm',e.message,false)}};
 
 // Admin-Aktionen
 $('lbsave').onclick=()=>act(()=>api('/admin/loginbot','POST',{accountId:$('lba').value,name:$('lbn').value}));
